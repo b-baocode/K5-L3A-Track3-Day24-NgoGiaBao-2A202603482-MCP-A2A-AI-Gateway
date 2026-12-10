@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Day 24 · AG-UI investigation</title>
+<style>
+  :root { --line: #d0d7de; --muted: #667085; --accent: #2e548a; --warn: #b54708; --ok: #2f8f5b;
+          --bg2: #f6f8fa; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: #1f2328; }
+  header { padding: 10px 16px; border-bottom: 1px solid var(--line); display: flex; gap: 12px;
+           align-items: center; flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0 12px 0 0; }
+  main { display: grid; grid-template-columns: 1.4fr 1fr; height: calc(100vh - 54px); }
+  section { overflow: auto; padding: 12px 16px; }
+  section + section { border-left: 1px solid var(--line); display: flex; flex-direction: column; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
+       margin: 4px 0 8px; }
+  select, input, button { font: inherit; padding: 5px 9px; }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 6px; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { font-weight: 600; }
+  .status-running { color: var(--warn); } .status-done { color: var(--ok); }
+  .status-error { color: #c62828; }
+  ol#events { list-style: none; padding: 0; margin: 0; }
+  ol#events li { border-left: 3px solid var(--line); padding: 3px 8px; margin: 0 0 4px; background: var(--bg2); }
+  li.step { border-color: var(--accent); }
+  li.tool { border-color: #8250df; }
+  li.retry { border-color: var(--warn); }
+  li.trace { border-color: var(--line); color: var(--muted); }
+  li.run { border-color: var(--ok); font-weight: 600; }
+  li.error { border-color: #c62828; color: #c62828; font-weight: 600; }
+  code { font: 12px ui-monospace, SFMono-Regular, Consolas, monospace; }
+  #output { background: var(--bg2); padding: 8px; white-space: pre-wrap; font: 12px ui-monospace, Consolas, monospace;
+            max-height: 30vh; overflow: auto; }
+  #chat { flex: 1; overflow: auto; }
+  .msg { margin: 6px 0; padding: 6px 10px; border-radius: 8px; max-width: 92%; white-space: pre-wrap; }
+  .user { background: #ddf4ff; margin-left: auto; }
+  .assistant { background: var(--bg2); }
+  form#ask { display: flex; gap: 6px; margin-top: 8px; }
+  form#ask input { flex: 1; }
+  .stats { color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Investigation timeline · AG-UI</h1>
+  <label for="case">Case</label>
+  <input id="case" list="case-list" value="L3A_MOCK_021" size="16">
+  <datalist id="case-list"></datalist>
+  <button id="run">Investigate</button>
+  <span>Status: <span id="status">idle</span></span>
+  <span class="stats" id="stats"></span>
+</header>
+<main>
+  <section>
+    <h2>Timeline (TOOL_CALL_* · STEP_* · STATE_DELTA)</h2>
+    <ol id="events"></ol>
+  </section>
+  <section>
+    <h2>Output (state /output)</h2>
+    <div id="output">—</div>
+    <h2 style="margin-top:12px">Chat (answers only from the output)</h2>
+    <div id="chat"></div>
+    <form id="ask">
+      <input id="question" placeholder="Hoàn bao nhiêu? Ai chịu trách nhiệm? Bằng chứng nào?" autocomplete="off">
+      <button type="submit" id="send">Ask</button>
+    </form>
+  </section>
+</main>
+<script>
+"use strict";
+const threadId = "thread_" + crypto.randomUUID();
+let state = {};
+const messages = [];
+const toolCalls = new Map();
+
+function el(tag, text, className) {
+  const n = document.createElement(tag);
+  if (text !== undefined) n.textContent = String(text);
+  if (className) n.className = className;
+  return n;
+}
+function logEvent(text, cls) {
+  const li = el("li", text, cls);
+  document.getElementById("events").appendChild(li);
+  li.scrollIntoView({ block: "nearest" });
+  return li;
+}
+function setStatus(text) {
+  const s = document.getElementById("status");
+  s.textContent = text; s.className = "status-" + text;
+}
+
+// --- minimal RFC 6902 JSON Patch (add / replace / remove), applied to a copy of the state ----
+function applyPatch(doc, ops) {
+  const root = structuredClone(doc);
+  for (const op of ops) {
+    const parts = op.path.split("/").slice(1).map((p) => p.replace(/~1/g, "/").replace(/~0/g, "~"));
+    const last = parts.pop();
+    let target = root;
+    for (const p of parts) target = Array.isArray(target) ? target[Number(p)] : target[p];
+    if (op.op === "add" || op.op === "replace") {
+      if (Array.isArray(target)) {
+        if (last === "-") target.push(op.value);
+        else if (op.op === "add") target.splice(Number(last), 0, op.value);
+        else target[Number(last)] = op.value;
+      } else target[last] = op.value;
+    } else if (op.op === "remove") {
+      if (Array.isArray(target)) target.splice(Number(last), 1); else delete target[last];
+    } else throw new Error("unsupported patch op " + op.op);
+  }
+  return root;
+}
+
+function renderState() {
+  if (state.status) setStatus(state.status);
+  document.getElementById("output").textContent = state.output ? JSON.stringify({
+    primary_issue: state.output.assessment.primary_issue,
+    case_status: state.output.assessment.case_status,
+    confidence: state.output.assessment.confidence,
+    refund_brl: state.output.financial_resolution.recommended_refund_brl,
+    responsible: state.output.root_cause_analysis.responsible_parties,
+    data_conflicts: state.output.data_conflicts,
+    evidence_refs: state.output.evidence_refs,
+  }, null, 2) : "—";
+  const s = state.mcp_stats;
+  document.getElementById("stats").textContent = s ?
+    `requests ${s.requests} · server_calls ${s.server_calls} · retries ${s.retries}` : "";
+}
+
+// --- SSE over fetch(): parse "data: ...\n\n" frames from the ReadableStream ------------------
+async function runAgent(body, onEvent) {
+  const response = await fetch("/agent", {
+    method: "POST", headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok || !response.body) throw new Error("HTTP " + response.status);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buffer.search(/\r?\n\r?\n/)) >= 0) {
+      const frame = buffer.slice(0, idx);
+      buffer = buffer.slice(idx).replace(/^\r?\n\r?\n/, "");
+      const data = frame.split(/\r?\n/).filter((l) => l.startsWith("data:"))
+        .map((l) => l.slice(5).trimStart()).join("\n");
+      if (data) onEvent(JSON.parse(data));
+    }
+  }
+}
+
+const textBuffers = new Map();
+function handle(ev) {
+  switch (ev.type) {
+    case "RUN_STARTED": logEvent("RUN_STARTED " + ev.runId, "run"); break;
+    case "RUN_FINISHED": logEvent("RUN_FINISHED", "run"); break;
+    case "RUN_ERROR": logEvent("RUN_ERROR: " + ev.message, "error"); setStatus("error"); break;
+    case "STATE_SNAPSHOT": state = ev.snapshot; renderState(); break;
+    case "STATE_DELTA":
+      state = applyPatch(state, ev.delta);
+      for (const op of ev.delta) {
+        if (op.path === "/timeline/-") {
+          const t = op.value;
+          logEvent(`trace · ${t.actor} · ${t.event_type}` + (t.target ? ` → ${t.target}` : "") +
+                   (t.decision_code ? ` · ${t.decision_code}` : "") + (t.tool_name ? ` · ${t.tool_name}` : ""), "trace");
+        }
+      }
+      renderState(); break;
+    case "STEP_STARTED": logEvent("▶ STEP " + ev.stepName, "step"); break;
+    case "STEP_FINISHED": logEvent("■ STEP " + ev.stepName, "step"); break;
+    case "TOOL_CALL_START":
+      toolCalls.set(ev.toolCallId, { name: ev.toolCallName, args: "", li: logEvent("⚙ " + ev.toolCallName + " …", "tool") });
+      break;
+    case "TOOL_CALL_ARGS": toolCalls.get(ev.toolCallId).args += ev.delta; break;
+    case "TOOL_CALL_END": {
+      const c = toolCalls.get(ev.toolCallId);
+      c.li.textContent = "⚙ " + c.name + " " + c.args; break;
+    }
+    case "TOOL_CALL_RESULT": {
+      const c = toolCalls.get(ev.toolCallId);
+      const r = JSON.parse(ev.content);
+      c.li.textContent = `⚙ ${c.name} → ${r.ok ? "ok" : "FAILED"}` + (r.evidence_ref ? ` · ${r.domain} · ${r.evidence_ref}` : "") +
+        (r.found === false ? " · found=false" : "") + (r.retries ? ` · retried ×${r.retries}` : "");
+      if (r.retries) c.li.className = "tool retry";
+      break;
+    }
+    case "TEXT_MESSAGE_START": textBuffers.set(ev.messageId, ""); break;
+    case "TEXT_MESSAGE_CONTENT": textBuffers.set(ev.messageId, textBuffers.get(ev.messageId) + ev.delta); break;
+    case "TEXT_MESSAGE_END": {
+      const content = textBuffers.get(ev.messageId);
+      messages.push({ id: ev.messageId, role: "assistant", content });
+      addChat("assistant", content); break;
+    }
+  }
+}
+function addChat(role, text) {
+  const box = document.getElementById("chat");
+  const div = el("div", text, "msg " + role);
+  box.appendChild(div); div.scrollIntoView({ block: "nearest" });
+}
+
+async function send(content, forwardedProps) {
+  const msg = { id: "msg_" + crypto.randomUUID(), role: "user", content };
+  messages.push(msg);
+  addChat("user", content);
+  const buttons = [document.getElementById("run"), document.getElementById("send")];
+  buttons.forEach((b) => (b.disabled = true));
+  try {
+    await runAgent({ threadId, runId: "run_" + crypto.randomUUID(), state, messages,
+                     tools: [], context: [], forwardedProps }, handle);
+  } catch (err) {
+    logEvent("stream failed: " + err.message, "error"); setStatus("error");
+  } finally { buttons.forEach((b) => (b.disabled = false)); }
+}
+
+document.getElementById("run").addEventListener("click", () => {
+  const caseId = document.getElementById("case").value.trim();
+  document.getElementById("events").replaceChildren();
+  state = {}; renderState();
+  send("Investigate " + caseId, { action: "investigate", case_id: caseId });
+});
+document.getElementById("ask").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const q = document.getElementById("question");
+  if (!q.value.trim()) return;
+  send(q.value.trim(), { action: "chat" });
+  q.value = "";
+});
+fetch("/cases").then((r) => r.json()).then((d) => {
+  const list = document.getElementById("case-list");
+  for (const id of d.case_ids) { const o = document.createElement("option"); o.value = id; list.appendChild(o); }
+}).catch(() => {});
+</script>
+</body>
+</html>

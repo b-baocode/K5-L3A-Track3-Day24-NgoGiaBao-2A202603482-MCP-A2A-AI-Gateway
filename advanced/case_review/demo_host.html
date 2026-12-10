@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MCP Apps demo host · case-review</title>
+<style>
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; display: grid;
+         grid-template-columns: 280px 1fr; height: 100vh; }
+  aside { border-right: 1px solid #d0d7de; padding: 12px; overflow: auto; background: #f6f8fa; }
+  h1 { font-size: 15px; margin: 0 0 8px; }
+  h2 { font-size: 12px; text-transform: uppercase; color: #667085; margin: 14px 0 6px; }
+  #cases button { display: block; width: 100%; text-align: left; margin: 2px 0; padding: 4px 8px;
+                  border: 1px solid #d0d7de; background: #fff; border-radius: 6px; cursor: pointer; font: inherit; }
+  #cases button.active { border-color: #2e548a; background: #ddf4ff; }
+  #log { font: 11px ui-monospace, Consolas, monospace; color: #667085; white-space: pre-wrap; }
+  #flags li { font-size: 12px; }
+  main { overflow: auto; padding: 12px; }
+  .chat { color: #667085; margin: 0 0 8px; }
+  iframe { width: 100%; border: 1px solid #d0d7de; border-radius: 8px; height: 400px; }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Demo host (MCP Apps)</h1>
+  <div id="tools"></div>
+  <h2>Cases (list_cases)</h2>
+  <div id="cases"></div>
+  <h2>Flagged (list_flagged)</h2>
+  <ul id="flags"></ul>
+  <h2>Host log</h2>
+  <div id="log"></div>
+</aside>
+<main>
+  <p class="chat" id="chat">Pick a case: the host calls <code>review_case</code> and renders its UI.</p>
+  <iframe id="view" sandbox="allow-scripts allow-forms" title="case-review UI"></iframe>
+</main>
+<script>
+"use strict";
+const view = document.getElementById("view");
+let pendingResult = null, viewReady = false, uiHtml = null;
+
+function log(t) { const d = document.getElementById("log"); d.textContent = (t + "\n" + d.textContent).slice(0, 4000); }
+async function api(path, body) {
+  const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" },
+                                      body: JSON.stringify(body) } : undefined);
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+function toView(msg) { view.contentWindow.postMessage(msg, "*"); }
+
+window.addEventListener("message", async (event) => {
+  if (event.source !== view.contentWindow) return;
+  const msg = event.data;
+  if (!msg || msg.jsonrpc !== "2.0") return;
+  log("view → host: " + msg.method);
+  if (msg.method === "ui/initialize") {
+    toView({ jsonrpc: "2.0", id: msg.id, result: {
+      protocolVersion: msg.params.protocolVersion, hostInfo: { name: "day24-demo-host", version: "1.0" },
+      hostCapabilities: { serverTools: {} }, hostContext: { theme: "light", displayMode: "inline" } } });
+  } else if (msg.method === "ui/notifications/initialized") {
+    viewReady = true; flush();
+  } else if (msg.method === "tools/call") {
+    try {
+      const result = await api("/api/call", { name: msg.params.name, arguments: msg.params.arguments, caller: "app" });
+      toView({ jsonrpc: "2.0", id: msg.id, result });
+      refreshFlags();
+    } catch (err) {
+      toView({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: err.message } });
+    }
+  } else if (msg.method === "ui/notifications/size-changed") {
+    view.style.height = Math.max(200, Math.ceil(msg.params.height) + 4) + "px";
+  } else if (msg.id !== undefined) {
+    toView({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "method not supported" } });
+  }
+});
+
+function flush() {
+  if (!viewReady || !pendingResult) return;
+  toView({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: pendingResult.args } });
+  toView({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: pendingResult.result });
+  pendingResult = null;
+}
+
+async function review(caseId) {
+  document.querySelectorAll("#cases button").forEach((b) => b.classList.toggle("active", b.textContent === caseId));
+  const args = { case_id: caseId };
+  const result = await api("/api/call", { name: "review_case", arguments: args, caller: "model" });
+  document.getElementById("chat").textContent = (result.content || []).map((c) => c.text).join("\n");
+  pendingResult = { args, result };
+  viewReady = false;
+  view.srcdoc = uiHtml;            // fresh sandboxed view per tool call
+}
+
+async function refreshFlags() {
+  const r = await api("/api/call", { name: "list_flagged", arguments: {}, caller: "model" });
+  const ul = document.getElementById("flags"); ul.replaceChildren();
+  for (const f of r.structuredContent.flags) { const li = document.createElement("li"); li.textContent = f.case_id + " · " + f.reason_code; ul.appendChild(li); }
+}
+
+(async () => {
+  const tools = await api("/api/tools");
+  document.getElementById("tools").textContent = "Tools: " + tools.tools.map((t) => t.name + "[" + t.visibility.join("+") + "]").join(", ");
+  const ui = await api("/api/resource?uri=" + encodeURIComponent("ui://case-review/review.html"));
+  uiHtml = ui.text; log("loaded " + ui.uri + " (" + ui.mimeType + ")");
+  const cases = await api("/api/call", { name: "list_cases", arguments: {}, caller: "model" });
+  const box = document.getElementById("cases");
+  for (const id of cases.structuredContent.case_ids) {
+    const b = document.createElement("button"); b.textContent = id; b.onclick = () => review(id); box.appendChild(b);
+  }
+  refreshFlags();
+  const start = new URLSearchParams(location.search).get("case");
+  if (start) review(start);
+})().catch((e) => log("error: " + e.message));
+</script>
+</body>
+</html>

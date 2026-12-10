@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Case review</title>
+<style>
+  :root { color-scheme: light dark; --line: #d0d7de; --muted: #667085; --accent: #2e548a;
+          --warn: #b54708; --ok: #2f8f5b; }
+  body { font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 16px; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  h2 { font-size: 14px; margin: 18px 0 6px; text-transform: uppercase; letter-spacing: .04em;
+       color: var(--muted); }
+  .sub { color: var(--muted); margin: 0 0 12px; }
+  .chips span { display: inline-block; border: 1px solid var(--line); border-radius: 999px;
+                padding: 2px 10px; margin: 0 6px 6px 0; }
+  .chips .warn { border-color: var(--warn); color: var(--warn); }
+  .chips .ok { border-color: var(--ok); color: var(--ok); }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line);
+           vertical-align: top; }
+  th { font-weight: 600; color: var(--muted); }
+  code { font: 12px ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .unlinked { color: var(--warn); font-weight: 600; }
+  form { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+  input { font: inherit; padding: 4px 8px; min-width: 260px; }
+  button { font: inherit; padding: 4px 12px; background: var(--accent); color: #fff;
+           border: 0; border-radius: 6px; cursor: pointer; }
+  #status { color: var(--muted); }
+  #empty { color: var(--muted); }
+</style>
+</head>
+<body>
+<p id="empty">Waiting for a <code>review_case</code> result from the host…</p>
+<main id="app" hidden>
+  <h1 id="title"></h1>
+  <p class="sub" id="subtitle"></p>
+  <div class="chips" id="chips"></div>
+
+  <h2>Refund</h2>
+  <table><thead><tr><th>Reason</th><th>Amount (BRL)</th><th>Entity</th></tr></thead>
+    <tbody id="refund-lines"></tbody></table>
+
+  <h2>Responsible parties and causes</h2>
+  <table><thead><tr><th>Party</th><th>Id</th></tr></thead><tbody id="parties"></tbody></table>
+  <p id="causes"></p>
+
+  <h2>Data conflicts</h2>
+  <table><thead><tr><th>Field</th><th>Sources</th><th>Selected</th><th>Resolution</th></tr>
+  </thead><tbody id="conflicts"></tbody></table>
+
+  <h2>Evidence → agent</h2>
+  <table><thead><tr><th>evidence_ref</th><th>Consumed by</th></tr></thead>
+    <tbody id="evidence"></tbody></table>
+
+  <h2>Trace timeline</h2>
+  <table><thead><tr><th>Time</th><th>Actor</th><th>Event</th><th>Target / tool</th>
+    <th>Decision</th></tr></thead><tbody id="timeline"></tbody></table>
+
+  <h2>Operator</h2>
+  <form id="flag-form">
+    <label for="reason">Reason code</label>
+    <input id="reason" value="NEEDS_MANUAL_REVIEW" pattern="[A-Z][A-Z0-9_]{2,79}" required>
+    <button type="submit">Flag case</button>
+    <span id="status"></span>
+  </form>
+</main>
+<script>
+"use strict";
+// MCP Apps view <-> host: JSON-RPC 2.0 over postMessage (ext-apps stable 2026-01-26).
+const PROTOCOL_VERSION = "2026-01-26";
+const REASON = /^[A-Z][A-Z0-9_]{2,79}$/;
+let nextId = 1;
+const pending = new Map();
+let current = null;
+
+function send(message) { window.parent.postMessage(message, "*"); }
+function request(method, params) {
+  const id = nextId++;
+  send({ jsonrpc: "2.0", id, method, params });
+  return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+}
+function notify(method, params) { send({ jsonrpc: "2.0", method, params }); }
+
+window.addEventListener("message", (event) => {
+  if (event.source !== window.parent) return;          // only trust the host frame
+  const msg = event.data;
+  if (!msg || msg.jsonrpc !== "2.0") return;
+  if (msg.id !== undefined && pending.has(msg.id) && !msg.method) {
+    const { resolve, reject } = pending.get(msg.id);
+    pending.delete(msg.id);
+    msg.error ? reject(msg.error) : resolve(msg.result);
+    return;
+  }
+  if (msg.method === "ui/notifications/tool-input") {
+    const args = (msg.params && msg.params.arguments) || {};
+    setText("status", args.case_id ? "Loading " + args.case_id + "…" : "");
+  } else if (msg.method === "ui/notifications/tool-result") {
+    const data = msg.params && (msg.params.structuredContent || msg.params.structured_content);
+    if (data && data.case_id) { setText("status", ""); render(data); }
+  } else if (msg.method === "ui/resource-teardown" && msg.id !== undefined) {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  if (className) node.className = className;
+  return node;
+}
+function setText(id, text) { document.getElementById(id).textContent = text; }
+function fillRows(id, rows, emptyText, cols) {
+  const body = document.getElementById(id);
+  body.replaceChildren();
+  if (!rows.length) {
+    const tr = el("tr"); const td = el("td", emptyText); td.colSpan = cols;
+    tr.appendChild(td); body.appendChild(tr); return;
+  }
+  for (const cells of rows) {
+    const tr = el("tr");
+    for (const cell of cells) tr.appendChild(cell instanceof Node ? wrap(cell) : el("td", cell));
+    body.appendChild(tr);
+  }
+}
+function wrap(node) { const td = el("td"); td.appendChild(node); return td; }
+
+function render(data) {
+  current = data;
+  document.getElementById("empty").hidden = true;
+  document.getElementById("app").hidden = false;
+  const a = data.assessment || {};
+  setText("title", data.case_id + " · " + a.primary_issue);
+  setText("subtitle", a.case_status + " · confidence " + a.confidence +
+          " · refund " + data.refund.recommended_refund_brl + " " + data.refund.currency);
+  const chips = document.getElementById("chips");
+  chips.replaceChildren();
+  if (data.review_recommended) {
+    for (const r of data.review_reasons) chips.appendChild(el("span", r, "warn"));
+  } else {
+    chips.appendChild(el("span", "No review trigger", "ok"));
+  }
+  for (const f of data.flags || []) chips.appendChild(el("span", "FLAGGED " + f.reason_code, "warn"));
+
+  fillRows("refund-lines", data.refund.refund_lines.map(
+    (l) => [l.reason_code, l.amount_brl, l.entity_id || "-"]), "No refund", 3);
+  fillRows("parties", data.responsible_parties.map(
+    (p) => [p.party_type, p.party_id || "-"]), "No responsible party", 2);
+  setText("causes", "Causes: " + (data.ranked_causes.map((c) => c.rank + ". " + c.cause_code)
+          .join("  ") || "-") + "   Actions: " + (data.resolution_actions.join(", ") || "-"));
+  fillRows("conflicts", data.data_conflicts.map(
+    (c) => [c.field, c.sources.join(" vs "), c.selected_source || "-", c.resolution_code]),
+    "No conflict", 4);
+  fillRows("evidence", data.evidence.map((e) => [
+    el("code", e.evidence_ref),
+    e.linked ? e.consumed_by.join(", ") : el("span", "không liên kết (no tool_result_consumed)", "unlinked"),
+  ]), "No evidence cited", 2);
+  fillRows("timeline", data.timeline.map((t) => [
+    (t.occurred_at || "").replace("T", " ").slice(0, 23), t.actor, t.event_type,
+    t.target || t.tool_name || "", t.decision_code || ""]), "No trace events", 5);
+  reportSize();
+}
+
+document.getElementById("flag-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!current) return;
+  const reason = document.getElementById("reason").value.trim();
+  if (!REASON.test(reason)) { setText("status", "Reason code must match " + REASON); return; }
+  setText("status", "Flagging…");
+  try {
+    const result = await request("tools/call",
+      { name: "flag_case", arguments: { case_id: current.case_id, reason_code: reason } });
+    const flag = result && result.structuredContent && result.structuredContent.flag;
+    setText("status", result && result.isError ? "Error" :
+            (result.structuredContent.created ? "Flagged: " : "Already flagged: ") +
+            (flag ? flag.reason_code : reason));
+    if (flag && !current.flags.some((f) => f.reason_code === flag.reason_code)) {
+      current.flags.push(flag); render(current);
+    }
+  } catch (err) {
+    setText("status", "Host refused the call: " + ((err && err.message) || "unknown error"));
+  }
+});
+
+function reportSize() {
+  notify("ui/notifications/size-changed",
+         { width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight });
+}
+new ResizeObserver(reportSize).observe(document.body);
+
+(async () => {
+  try {
+    await request("ui/initialize", {
+      appInfo: { name: "case-review", version: "1.0.0" },
+      appCapabilities: {},
+      protocolVersion: PROTOCOL_VERSION,
+    });
+  } catch (err) { /* host without handshake support: still listen for results */ }
+  notify("ui/notifications/initialized", {});
+})();
+</script>
+</body>
+</html>
